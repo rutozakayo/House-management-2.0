@@ -1,5 +1,6 @@
 import { eq } from "drizzle-orm";
 import { toNextJsHandler } from "better-auth/next-js";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { auth } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { user } from "@/lib/db/schema";
@@ -25,7 +26,11 @@ export async function POST(request: Request) {
     }
 
     const submittedEmail = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
-    if (!ownerEmail || submittedEmail !== ownerEmail) {
+    const setupCode = process.env.MPESA_OWNER_SETUP_CODE;
+    const suppliedCode = request.headers.get("x-owner-setup-code") ?? "";
+    const configuredDigest = createHash("sha256").update(setupCode ?? "").digest();
+    const suppliedDigest = createHash("sha256").update(suppliedCode).digest();
+    if (!ownerEmail || submittedEmail !== ownerEmail || !setupCode || setupCode.length < 32 || !timingSafeEqual(configuredDigest, suppliedDigest)) {
       return Response.json(
         { message: "Owner account setup is unavailable." },
         { status: 403, headers: { "Cache-Control": "no-store" } },

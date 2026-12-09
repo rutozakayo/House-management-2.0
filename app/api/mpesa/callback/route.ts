@@ -1,12 +1,13 @@
 import "server-only";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { mpesaPayments } from "@/lib/db/schema";
 import { queryStkPush } from "@/lib/mpesa/daraja";
 import {
   isCallbackCorrelated,
   isTerminalPaymentStatus,
-  normalizeMpesaPhone,
+  parseStkCallback,
+  resolveStkCallbackOutcome,
   verifyCallbackState,
 } from "@/lib/mpesa/validation.mjs";
 
@@ -15,20 +16,22 @@ export const dynamic = "force-dynamic";
 
 const headers = { "Cache-Control": "no-store, max-age=0" };
 
+type StkCallback = {
+  checkoutRequestId: string;
+  resultCode: number | null;
+  amount: number | null;
+  phoneNumber: string | null;
+  receipt: string;
+};
+
+type CallbackOutcome =
+  | { status: "ignore" }
+  | { status: "needs_review"; resultCode: number | null; resultDescription: string }
+  | { status: "failed"; resultCode: number; resultDescription: string }
+  | { status: "succeeded"; resultCode: 0; resultDescription: string; receipt: string };
+
 function acknowledge() {
   return Response.json({ ResultCode: 0, ResultDesc: "Accepted" }, { headers });
-}
-
-function metadataValue(items: unknown, name: string): unknown {
-  if (!Array.isArray(items)) return undefined;
-  const item = items.find(
-    (value) =>
-      value &&
-      typeof value === "object" &&
-      "Name" in value &&
-      value.Name === name,
-  );
-  return item && typeof item === "object" && "Value" in item ? item.Value : undefined;
 }
 
 export async function POST(request: Request) {
@@ -46,31 +49,14 @@ export async function POST(request: Request) {
     return Response.json({ ResultCode: 1, ResultDesc: "Invalid callback." }, { status: 400, headers });
   }
 
-  const callback =
-    payload &&
-    typeof payload === "object" &&
-    "Body" in payload &&
-    payload.Body &&
-    typeof payload.Body === "object" &&
-    "stkCallback" in payload.Body
-      ? payload.Body.stkCallback
-      : null;
-
-  if (!callback || typeof callback !== "object") return acknowledge();
-
-  const checkoutRequestId =
-    "CheckoutRequestID" in callback && typeof callback.CheckoutRequestID === "string"
-      ? callback.CheckoutRequestID
-      : "";
-  if (!checkoutRequestId) return acknowledge();
+  const callback = parseStkCallback(payload) as StkCallback | null;
+  if (!callback) return acknowledge();
 
   const [payment] = await db
     .select({
       id: mpesaPayments.id,
       userId: mpesaPayments.userId,
       checkoutRequestId: mpesaPayments.checkoutRequestId,
-      houseId: mpesaPayments.houseId,
-      month: mpesaPayments.month,
       amount: mpesaPayments.amount,
       phoneNumber: mpesaPayments.phoneNumber,
       status: mpesaPayments.status,
@@ -84,116 +70,55 @@ export async function POST(request: Request) {
     )
     .limit(1);
 
-  if (!payment || !isCallbackCorrelated(payment, checkoutRequestId)) return acknowledge();
+  if (!payment || !isCallbackCorrelated(payment, callback.checkoutRequestId)) return acknowledge();
   if (isTerminalPaymentStatus(payment.status)) return acknowledge();
 
-  const resultCodeValue = "ResultCode" in callback ? Number(callback.ResultCode) : Number.NaN;
   const callbackReceivedAt = new Date();
-  const updateBase = {
-    checkoutRequestId: payment.checkoutRequestId,
+  let queryResult: { responseCode: string; resultCode: string } | null = null;
+  if (callback.resultCode !== null) {
+    try {
+      queryResult = await queryStkPush(callback.checkoutRequestId);
+    } catch {
+      queryResult = null;
+    }
+  }
+
+  const outcome = resolveStkCallbackOutcome(payment, callback, queryResult) as CallbackOutcome;
+  if (outcome.status === "ignore") return acknowledge();
+
+  const updateFields: Partial<typeof mpesaPayments.$inferInsert> = {
     callbackReceivedAt,
     updatedAt: callbackReceivedAt,
+    status: outcome.status,
+    resultCode: outcome.resultCode,
+    resultDescription: outcome.resultDescription,
   };
-  const updateWhere = and(
-    eq(mpesaPayments.id, payment.id),
-    eq(mpesaPayments.userId, payment.userId),
-    inArray(mpesaPayments.status, ["pending", "needs_review"]),
-  );
-
-  if (!Number.isSafeInteger(resultCodeValue)) {
-    await db
-      .update(mpesaPayments)
-      .set({
-        ...updateBase,
-        status: "needs_review",
-        resultDescription: "M-Pesa confirmation requires review.",
-      })
-      .where(updateWhere);
-    return acknowledge();
+  if (outcome.status === "succeeded" || outcome.status === "failed") {
+    updateFields.checkoutRequestId = callback.checkoutRequestId;
+  }
+  if (outcome.status === "succeeded") {
+    updateFields.mpesaReceiptNumber = outcome.receipt;
+    updateFields.completedAt = callbackReceivedAt;
   }
 
-  if (resultCodeValue !== 0) {
-    await db
-      .update(mpesaPayments)
-      .set({
-        ...updateBase,
-        status: "failed",
-        resultCode: resultCodeValue,
-        resultDescription: "The M-Pesa payment was not completed.",
-      })
-      .where(updateWhere);
-    return acknowledge();
-  }
-
-  const items = "CallbackMetadata" in callback && callback.CallbackMetadata && typeof callback.CallbackMetadata === "object"
-    ? "Item" in callback.CallbackMetadata
-      ? callback.CallbackMetadata.Item
-      : undefined
-    : undefined;
-  const rawAmount = metadataValue(items, "Amount");
-  const rawPhone = metadataValue(items, "PhoneNumber");
-  const rawReceipt = metadataValue(items, "MpesaReceiptNumber");
-  const callbackAmount = rawAmount === undefined ? Number.NaN : Number(rawAmount);
-  const callbackPhone = normalizeMpesaPhone(rawPhone);
-  const receipt = typeof rawReceipt === "string" ? rawReceipt.trim() : "";
-
-  if (
-    callbackAmount !== payment.amount ||
-    callbackPhone !== payment.phoneNumber ||
-    !/^[A-Z0-9]{4,32}$/i.test(receipt)
-  ) {
-    await db
-      .update(mpesaPayments)
-      .set({
-        ...updateBase,
-        status: "needs_review",
-        resultCode: 0,
-        resultDescription: "M-Pesa confirmation details did not match the request.",
-      })
-      .where(updateWhere);
-    return acknowledge();
-  }
-
-  let queryResult: { responseCode: string; resultCode: string };
-  try {
-    queryResult = await queryStkPush(checkoutRequestId);
-  } catch {
-    await db
-      .update(mpesaPayments)
-      .set({
-        ...updateBase,
-        status: "needs_review",
-        resultCode: 0,
-        resultDescription: "M-Pesa could not be independently confirmed. Check the receipt before retrying.",
-      })
-      .where(updateWhere);
-    return acknowledge();
-  }
-
-  if (queryResult.responseCode !== "0" || queryResult.resultCode !== "0") {
-    await db
-      .update(mpesaPayments)
-      .set({
-        ...updateBase,
-        status: "needs_review",
-        resultCode: 0,
-        resultDescription: "M-Pesa could not be independently confirmed. Check the receipt before retrying.",
-      })
-      .where(updateWhere);
-    return acknowledge();
-  }
+  const checkoutRequestCondition = payment.checkoutRequestId
+    ? eq(mpesaPayments.checkoutRequestId, payment.checkoutRequestId)
+    : or(
+        isNull(mpesaPayments.checkoutRequestId),
+        eq(mpesaPayments.checkoutRequestId, callback.checkoutRequestId),
+      );
 
   await db
     .update(mpesaPayments)
-    .set({
-      ...updateBase,
-      status: "succeeded",
-      resultCode: 0,
-      resultDescription: "Payment confirmed by Safaricom.",
-      mpesaReceiptNumber: receipt,
-      completedAt: callbackReceivedAt,
-    })
-    .where(updateWhere);
+    .set(updateFields)
+    .where(
+      and(
+        eq(mpesaPayments.id, payment.id),
+        eq(mpesaPayments.userId, payment.userId),
+        inArray(mpesaPayments.status, ["pending", "needs_review"]),
+        checkoutRequestCondition,
+      ),
+    );
 
   return acknowledge();
 }

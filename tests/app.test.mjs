@@ -40,7 +40,17 @@ const dom = new JSDOM(html.replace('<script src="app.js"></script>', shim + `<sc
   url: 'https://localhost/',
   runScripts: 'dangerously',
   pretendToBeVisual: true,
-  virtualConsole
+  virtualConsole,
+  beforeParse(window) {
+    const RealDate = window.Date;
+    const fixedTime = new RealDate('2026-11-06T12:00:00Z').getTime();
+    window.Date = class extends RealDate {
+      constructor(...args) {
+        super(...(args.length ? args : [fixedTime]));
+      }
+      static now() { return fixedTime; }
+    };
+  }
 });
 const { window } = dom;
 const doc = window.document;
