@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import {
+  DARAJA_CALLBACK_PATH,
   isAllowedRequestOrigin,
   isCallbackCorrelated,
   isTerminalPaymentStatus,
   normalizeMpesaPhone,
+  parseStkCallback,
   resolveIdempotencyAction,
+  resolveStkCallbackOutcome,
   signCallbackState,
   validateStkPushInput,
   verifyCallbackState,
@@ -64,10 +67,87 @@ assert.equal(verifyCallbackState(`${payload}.${alteredSignature}`, secret, now),
 
 assert.equal(isCallbackCorrelated({ checkoutRequestId: "ws-1" }, "ws-1"), true);
 assert.equal(isCallbackCorrelated({ checkoutRequestId: "ws-1" }, "ws-2"), false);
-assert.equal(isCallbackCorrelated({ checkoutRequestId: null }, "ws-1"), false);
+assert.equal(isCallbackCorrelated({ checkoutRequestId: null }, "ws-1"), true);
 assert.equal(isCallbackCorrelated(null, "ws-1"), false);
 assert.equal(isTerminalPaymentStatus("succeeded"), true);
 assert.equal(isTerminalPaymentStatus("failed"), true);
 assert.equal(isTerminalPaymentStatus("pending"), false);
+assert.equal(DARAJA_CALLBACK_PATH, "/api/payment-callback");
+assert.doesNotMatch(DARAJA_CALLBACK_PATH, /mpesa|safaricom|sql/i);
 
-console.log("mpesa: PASS — phone, amount/currency, idempotency, callback signature and correlation");
+const payment = {
+  checkoutRequestId: null,
+  amount: 12500,
+  phoneNumber: "254712345678",
+  status: "pending",
+};
+const successCallback = parseStkCallback({
+  Body: {
+    stkCallback: {
+      CheckoutRequestID: "ws-1",
+      ResultCode: 0,
+      CallbackMetadata: {
+        Item: [
+          { Name: "Amount", Value: 12500 },
+          { Name: "PhoneNumber", Value: 254712345678 },
+          { Name: "MpesaReceiptNumber", Value: "QWE123ABC" },
+        ],
+      },
+    },
+  },
+});
+assert.deepEqual(successCallback, {
+  checkoutRequestId: "ws-1",
+  resultCode: 0,
+  amount: 12500,
+  phoneNumber: "254712345678",
+  receipt: "QWE123ABC",
+});
+assert.equal(parseStkCallback({ Body: { stkCallback: { ResultCode: 0 } } }), null);
+assert.equal(
+  resolveStkCallbackOutcome(payment, successCallback, { responseCode: "0", resultCode: "0" }).status,
+  "succeeded",
+);
+assert.equal(resolveStkCallbackOutcome(payment, successCallback, null).status, "needs_review");
+assert.equal(
+  resolveStkCallbackOutcome(payment, successCallback, { responseCode: "0", resultCode: "1032" }).status,
+  "needs_review",
+);
+assert.equal(
+  resolveStkCallbackOutcome({ ...payment, checkoutRequestId: "ws-2" }, successCallback, {
+    responseCode: "0",
+    resultCode: "0",
+  }).status,
+  "ignore",
+);
+assert.equal(
+  resolveStkCallbackOutcome({ ...payment, status: "succeeded" }, successCallback, {
+    responseCode: "0",
+    resultCode: "0",
+  }).status,
+  "ignore",
+);
+
+const failureCallback = {
+  checkoutRequestId: "ws-1",
+  resultCode: 1032,
+  amount: null,
+  phoneNumber: null,
+  receipt: "",
+};
+assert.equal(
+  resolveStkCallbackOutcome(payment, failureCallback, { responseCode: "0", resultCode: "1032" }).status,
+  "failed",
+);
+assert.equal(
+  resolveStkCallbackOutcome(payment, failureCallback, { responseCode: "0", resultCode: "0" }).status,
+  "needs_review",
+);
+
+const mismatchedAmountCallback = { ...successCallback, amount: 1000 };
+assert.equal(
+  resolveStkCallbackOutcome(payment, mismatchedAmountCallback, { responseCode: "0", resultCode: "0" }).status,
+  "needs_review",
+);
+
+console.log("mpesa: PASS — validation, idempotency, callback correlation, independently confirmed outcomes");

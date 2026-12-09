@@ -20,22 +20,7 @@ function allowedRequestOrigins(request: Request): string[] {
     );
   }
 
-  const requestUrl = new URL(request.url);
-  origins.push(requestUrl.origin);
-  const forwardedProtocol = request.headers
-    .get("x-forwarded-proto")
-    ?.split(",")[0]
-    ?.trim();
-  const protocol = forwardedProtocol === "https" || forwardedProtocol === "http"
-    ? forwardedProtocol
-    : requestUrl.protocol.slice(0, -1);
-  for (const header of ["x-forwarded-host", "host"]) {
-    const hosts = request.headers.get(header)?.split(",") ?? [];
-    for (const host of hosts) {
-      const normalizedHost = host.trim();
-      if (normalizedHost) origins.push(`${protocol}://${normalizedHost}`);
-    }
-  }
+  origins.push(new URL(request.url).origin);
 
   return origins.filter((origin): origin is string => Boolean(origin));
 }

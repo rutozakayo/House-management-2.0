@@ -1,6 +1,6 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
-import { and, count, eq, gte, inArray } from "drizzle-orm";
+import { and, count, eq, gte, inArray, isNull, or } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { mpesaPayments } from "@/lib/db/schema";
 import { requireOwner } from "@/lib/mpesa/authorization";
@@ -11,6 +11,7 @@ import {
   isDarajaConfigured,
 } from "@/lib/mpesa/daraja";
 import {
+  DARAJA_CALLBACK_PATH,
   resolveIdempotencyAction,
   signCallbackState,
   validateStkPushInput,
@@ -179,7 +180,7 @@ export async function POST(request: Request) {
 
   const id = randomUUID();
   const callbackState = signCallbackState(id, access.userId, secret);
-  const callbackUrl = new URL("/api/mpesa/callback", publicOrigin);
+  const callbackUrl = new URL(DARAJA_CALLBACK_PATH, publicOrigin);
   callbackUrl.searchParams.set("state", callbackState);
   const accountReference = `RENT-${id.replace(/-/g, "").slice(0, 6)}`;
 
@@ -287,7 +288,11 @@ export async function POST(request: Request) {
         and(
           eq(mpesaPayments.id, id),
           eq(mpesaPayments.userId, access.userId),
-          eq(mpesaPayments.status, "pending"),
+          inArray(mpesaPayments.status, ["pending", "needs_review"]),
+          or(
+            isNull(mpesaPayments.checkoutRequestId),
+            eq(mpesaPayments.checkoutRequestId, result.checkoutRequestId),
+          ),
         ),
       );
   } catch {

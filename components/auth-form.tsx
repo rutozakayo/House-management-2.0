@@ -15,6 +15,7 @@ export function AuthForm({ mode }: AuthFormProps) {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [setupCode, setSetupCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -29,7 +30,7 @@ export function AuthForm({ mode }: AuthFormProps) {
             name: name.trim(),
             email: email.trim().toLowerCase(),
             password,
-          })
+          }, { headers: { "x-owner-setup-code": setupCode } })
         : await authClient.signIn.email({
             email: email.trim().toLowerCase(),
             password,
@@ -120,6 +121,24 @@ export function AuthForm({ mode }: AuthFormProps) {
             />
           </label>
 
+          {isSignUp && (
+            <label className="auth-field" htmlFor="auth-setup-code">
+              Owner setup code
+              <input
+                className="auth-input"
+                id="auth-setup-code"
+                name="setupCode"
+                type="password"
+                value={setupCode}
+                onChange={(event) => setSetupCode(event.target.value)}
+                autoComplete="off"
+                minLength={32}
+                maxLength={256}
+                required
+              />
+            </label>
+          )}
+
           {error && <p className="auth-error" role="alert">{error}</p>}
 
           <button className="auth-button" type="submit" disabled={loading}>
@@ -129,7 +148,7 @@ export function AuthForm({ mode }: AuthFormProps) {
 
         <p className="auth-note">
           {isSignUp
-            ? "Only the configured owner email can create this account."
+            ? "The configured owner email and setup code are required to create this account."
             : "Your password is handled by Better Auth and is never stored in the browser ledger."}
         </p>
 
